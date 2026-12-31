@@ -55,9 +55,22 @@ async function searchListings(db, intent) {
   }));
 }
 
-router.post("/ai/chat", rateLimit({ windowMs: 60000, max: 20, message: "The assistant is receiving too many messages. Please wait a moment." }), async (req, res) => {
+const DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite";
+
+function getGeminiModel() {
+  const configured = (process.env.GEMINI_MODEL || "").trim();
+  if (!configured || configured === "gemini-3.8-flash") {
+    return DEFAULT_GEMINI_MODEL;
+  }
+  return configured;
+}
+
+async function handleChat(req, res) {
   const message = String(req.body?.message || "").trim().slice(0, 1000);
-  if (!message) return res.status(400).json({ success: false, message: "message is required." });
+  if (!message) {
+    return res.status(400).json({ success: false, message: "message is required." });
+  }
+
   const db = getDb();
   const intent = parseIntent(message);
   const listings = await searchListings(db, intent).catch(() => []);
@@ -67,13 +80,14 @@ router.post("/ai/chat", rateLimit({ windowMs: 60000, max: 20, message: "The assi
     const reply = listings.length
       ? `I found ${listings.length} matching listing(s) below. I can show real results, but the AI answer service is not configured on the server right now.`
       : "I could not find matching approved listings for that request. Try different keywords, a wider budget, or browse all listings. (AI service is not configured on the server right now.)";
-    return res.json({ success: true, reply, listings });
+    return res.json({ success: true, reply, listings, aiUnavailable: true });
   }
+
   try {
     const { GoogleGenAI } = await import("@google/genai");
     const ai = new GoogleGenAI({ apiKey });
     const result = await ai.models.generateContent({
-      model: process.env.GEMINI_MODEL || "gemini-3.8-flash",
+      model: getGeminiModel(),
       contents: `User: ${message}\n\nReal matching listings from the database (JSON):\n${JSON.stringify(listings)}`,
       config: {
         systemInstruction: `You are Bechedaw Assistant for Bechedaw.com.\n${WEBSITE_CONTEXT}\nUse ONLY the listings JSON provided for product recommendations. If it is empty, clearly say no matching listings were found and suggest browsing/searching. Never invent products, prices, sellers, or availability.`,
@@ -85,21 +99,20 @@ router.post("/ai/chat", rateLimit({ windowMs: 60000, max: 20, message: "The assi
   } catch (e) {
     console.error("Gemini error:", e.message);
     const reply = listings.length
-      ? `The AI service is temporarily unavailable, but here are the real matching listings from the marketplace below.`
+      ? "The AI service is temporarily unavailable, but here are the real matching listings from the marketplace below."
       : "The AI assistant is temporarily unavailable. Please try the Browse Listings page to search manually.";
     return res.json({ success: true, reply, listings, aiUnavailable: true });
   }
-});
+}
+
+router.post(
+  "/ai/chat",
+  verifyToken,
+  rateLimit({ windowMs: 60000, max: 20, message: "The assistant is receiving too many messages. Please wait a moment." }),
+  handleChat,
+);
 
 // Authenticated chat variant kept for deployments that require login (CHATBOT_REQUIRE_AUTH=true on the frontend).
-router.post("/ai/chat/auth", verifyToken, rateLimit({ windowMs: 60000, max: 20 }), async (req, res) => {
-  req.url = "/ai/chat";
-  // delegate by re-running the handler logic through internal redirect is complex; simplest: call same code path
-  const message = String(req.body?.message || "").trim().slice(0, 1000);
-  if (!message) return res.status(400).json({ success: false, message: "message is required." });
-  const db = getDb();
-  const listings = await searchListings(db, parseIntent(message)).catch(() => []);
-  return res.json({ success: true, reply: listings.length ? `Here are matching listings I found for you.` : "No matching approved listings found.", listings });
-});
+router.post("/ai/chat/auth", verifyToken, rateLimit({ windowMs: 60000, max: 20 }), handleChat);
 
 export default router;
