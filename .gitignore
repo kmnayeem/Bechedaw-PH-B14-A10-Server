@@ -1,3 +1,5 @@
 node_modules
 .env
 .vercel
+seed-test.local.json
+*.log
