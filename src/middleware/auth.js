@@ -2,11 +2,21 @@ import { createRemoteJWKSet, jwtVerify } from "jose";
 import { getDb } from "../config/db.js";
 import { idVariants, sanitizeUser } from "../utils/helpers.js";
 
-const authBase = (process.env.BETTER_AUTH_URL || process.env.CLIENT_URL || "").replace(/\/$/, "");
+const authBase = (process.env.BETTER_AUTH_URL || process.env.CLIENT_URL || "").trim().replace(/\/$/, "");
 let JWKS = null;
+let jwksInitError = null;
 function getJWKS() {
   if (!authBase) return null;
-  if (!JWKS) JWKS = createRemoteJWKSet(new URL("/api/auth/jwks", authBase));
+  if (jwksInitError) return null;
+  if (!JWKS) {
+    try {
+      JWKS = createRemoteJWKSet(new URL("/api/auth/jwks", authBase));
+    } catch (e) {
+      jwksInitError = e;
+      console.error("Invalid BETTER_AUTH_URL / CLIENT_URL for JWKS:", e.message);
+      return null;
+    }
+  }
   return JWKS;
 }
 
@@ -62,6 +72,9 @@ export function requireApprovedSeller(req, res, next) {
   if (!req.user) return res.status(401).json({ success: false, message: "Authentication required." });
   if (req.user.role !== "seller") {
     return res.status(403).json({ success: false, message: "Only seller accounts can perform this action." });
+  }
+  if (req.user.sellerStatus !== "approved") {
+    return res.status(403).json({ success: false, message: "Your seller account is pending admin approval." });
   }
   next();
 }

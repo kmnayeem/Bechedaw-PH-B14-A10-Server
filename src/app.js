@@ -1,6 +1,7 @@
+import crypto from "node:crypto";
 import express from "express";
 import cors from "cors";
-import { getDb } from "./config/db.js";
+import { connectDB, ensureIndexes } from "./config/db.js";
 import { verifyToken, requireApprovedSeller } from "./middleware/auth.js";
 import { upload, uploadToImgBB, errorHandler } from "./middleware/misc.js";
 import usersRouter from "./modules/users/users.route.js";
@@ -16,9 +17,19 @@ import dashboardRouter from "./modules/dashboard/dashboard.route.js";
 import aiRouter from "./modules/aiAssistant/aiAssistant.route.js";
 
 const app = express();
+let indexesScheduled = false;
+
+app.use((req, res, next) => {
+  const reqId = req.headers["x-vercel-id"] || req.headers["x-request-id"] || crypto.randomUUID();
+  req.requestId = String(reqId);
+  res.setHeader("X-Request-Id", req.requestId);
+  next();
+});
 
 const allowedOrigins = (process.env.CLIENT_URLS || process.env.FRONTEND_URL || process.env.CLIENT_URL || "http://localhost:3000")
-  .split(",").map((u) => u.trim().replace(/\/$/, ""));
+  .split(",")
+  .map((u) => u.trim().replace(/\/$/, ""))
+  .filter(Boolean);
 
 app.use(cors({
   origin: (origin, cb) => {
@@ -29,20 +40,40 @@ app.use(cors({
   methods: ["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
   allowedHeaders: ["Content-Type", "Authorization"],
 }));
+async function ensureDb(req, res, next) {
+  try {
+    const db = await connectDB();
+    if (!indexesScheduled) {
+      indexesScheduled = true;
+      ensureIndexes(db).catch((e) => {
+        indexesScheduled = false;
+        console.error("Index initialization failed:", e?.message || e);
+      });
+    }
+    return next();
+  } catch (e) {
+    console.error(`[${req.requestId || "-"}] Database connection failed:`, e?.message || e);
+    return res.status(503).json({ success: false, message: "Database connection unavailable." });
+  }
+}
+
 // Stripe webhook must receive the raw body for signature verification before express.json().
-app.post("/api/payments/webhook", express.raw({ type: "application/json" }), stripeWebhookHandler);
+app.post("/api/payments/webhook", ensureDb, express.raw({ type: "application/json" }), stripeWebhookHandler);
 
 app.use(express.json({ limit: "1mb" }));
 
 app.get("/", (req, res) => res.json({ success: true, service: "Bechedaw.com API", status: "running" }));
 app.get("/health", async (req, res) => {
   try {
-    await getDb().command({ ping: 1 });
+    const db = await connectDB();
+    await db.command({ ping: 1 });
     return res.json({ success: true, status: "ok", db: "connected", payments: process.env.STRIPE_SECRET_KEY ? "configured" : "not-configured", ai: process.env.GEMINI_API_KEY ? "configured" : "not-configured" });
   } catch {
     return res.status(503).json({ success: false, status: "db-unavailable" });
   }
 });
+
+app.use("/api", ensureDb);
 
 // Image upload via ImgBB (authenticated). Profile: any signed-in user.
 // Listing images: approved sellers only.

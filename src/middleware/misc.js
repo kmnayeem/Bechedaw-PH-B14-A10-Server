@@ -23,9 +23,12 @@ export function errorHandler(err, req, res, next) {
     if (err.code === "LIMIT_FILE_SIZE") return res.status(400).json({ success: false, message: "Image must be smaller than 5 MB." });
     return res.status(400).json({ success: false, message: err.message });
   }
+  if (err?.type === "entity.parse.failed") {
+    return res.status(400).json({ success: false, message: "Invalid JSON request body." });
+  }
   if (err?.status === 400) return res.status(400).json({ success: false, message: err.message });
   if (err?.message === "Not allowed by CORS") return res.status(403).json({ success: false, message: "Origin not allowed." });
-  console.error("Server error:", err?.message || err);
+  console.error(`[${req.requestId || "-"}] ${req.method} ${req.originalUrl} ->`, err?.message || err);
   return res.status(err?.status || 500).json({ success: false, message: err?.status ? err.message : "Internal server error." });
 }
 

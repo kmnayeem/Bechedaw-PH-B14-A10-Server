@@ -1,15 +1,35 @@
 import { MongoClient } from "mongodb";
 
-const uri = process.env.MONGODB_URI;
-if (!uri) throw new Error("MONGODB_URI is missing in .env");
-
-const client = new MongoClient(uri);
+let client = null;
 let db = null;
 let connectPromise = null;
+
+function getMongoUri() {
+  const uri = (process.env.MONGODB_URI || "").trim();
+  if (!uri) {
+    throw new Error("MONGODB_URI environment variable is missing.");
+  }
+  if (!uri.startsWith("mongodb://") && !uri.startsWith("mongodb+srv://")) {
+    throw new Error("MONGODB_URI must be a valid mongodb:// or mongodb+srv:// connection string.");
+  }
+  return uri;
+}
 
 export async function connectDB() {
   if (db) return db;
   if (!connectPromise) {
+    const uri = getMongoUri();
+    if (!client) {
+      client = new MongoClient(uri, {
+        maxPoolSize: 10,
+        serverSelectionTimeoutMS: 5000,
+        socketTimeoutMS: 45000,
+      });
+      client.on("close", () => {
+        db = null;
+        connectPromise = null;
+      });
+    }
     connectPromise = client.connect().then(() => {
       db = client.db(process.env.MONGODB_DB_NAME || "bechedaw");
       return db;
@@ -19,6 +39,7 @@ export async function connectDB() {
     return await connectPromise;
   } catch (e) {
     connectPromise = null;
+    db = null;
     throw e;
   }
 }
@@ -29,7 +50,10 @@ export function getDb() {
 }
 
 export async function closeDB() {
-  await client.close().catch(() => {});
+  if (client) {
+    await client.close().catch(() => {});
+  }
+  client = null;
   db = null;
   connectPromise = null;
 }
