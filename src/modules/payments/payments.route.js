@@ -2,7 +2,7 @@ import { Router } from "express";
 import Stripe from "stripe";
 import { getDb } from "../../config/db.js";
 import { verifyToken, requireAdmin } from "../../middleware/auth.js";
-import { idVariants, notify, priceToMinor, escapeRegex, parsePagination } from "../../utils/helpers.js";
+import { idVariants, notify, priceToMinor, escapeRegex, parsePagination, getUserById } from "../../utils/helpers.js";
 import { shapeOrder } from "../orders/orders.route.js";
 
 const router = Router();
@@ -19,6 +19,9 @@ function getStripe() {
 // server-side with the secret key and validating it against MongoDB.
 
 router.post("/payments/create-checkout", verifyToken, async (req, res) => {
+  if (req.user.role !== "user") {
+    return res.status(403).json({ success: false, message: "Only buyer accounts can purchase marketplace listings." });
+  }
   const stripe = getStripe();
   if (!stripe) return res.status(503).json({ success: false, message: "Stripe is not configured on the server (STRIPE_SECRET_KEY missing)." });
   const listingId = String(req.body?.listingId || "");
@@ -30,20 +33,33 @@ router.post("/payments/create-checkout", verifyToken, async (req, res) => {
   const listing = await db.collection("listings").findOne({ _id: { $in: idVariants(listingId) } });
   if (!listing) return res.status(404).json({ success: false, message: "Listing not found." });
   if (listing.status !== "approved") return res.status(400).json({ success: false, message: "This listing is not available for purchase." });
+  if (!Number.isFinite(Number(listing.price)) || Number(listing.price) <= 0) {
+    return res.status(400).json({ success: false, message: "This listing has an invalid price." });
+  }
   if (String(listing.sellerId) === req.userId) return res.status(400).json({ success: false, message: "You cannot buy your own listing." });
+
+  const seller = await getUserById(db, listing.sellerId);
+  if (!seller || seller.isBanned || (seller.role !== "seller" && seller.role !== "admin")) {
+    return res.status(400).json({ success: false, message: "This listing's seller is not eligible to sell." });
+  }
 
   const paidOrder = await db.collection("orders").findOne({ listingId: String(listing._id), paymentStatus: "paid", status: { $nin: ["cancelled", "refunded"] } });
   if (paidOrder) return res.status(409).json({ success: false, message: "This item has already been purchased." });
+
+  const cleanAddress = shippingAddress.trim().slice(0, 500);
 
   // Reuse an eligible unpaid order for this buyer+listing (retry-safe)
   let order = await db.collection("orders").findOne({
     buyerId: req.userId, listingId: String(listing._id), paymentStatus: "unpaid", status: "pending",
   });
-  if (!order) {
+  if (order) {
+    await db.collection("orders").updateOne({ _id: order._id }, { $set: { shippingAddress: cleanAddress, updatedAt: new Date() } });
+    order.shippingAddress = cleanAddress;
+  } else {
     const doc = {
       buyerId: req.userId, sellerId: String(listing.sellerId), listingId: String(listing._id),
       amount: Number(listing.price), status: "pending", paymentStatus: "unpaid",
-      shippingAddress: shippingAddress.trim().slice(0, 500),
+      shippingAddress: cleanAddress,
       stripeSessionId: null, createdAt: new Date(), updatedAt: new Date(),
     };
     const r = await db.collection("orders").insertOne(doc);
@@ -91,19 +107,13 @@ router.post("/payments/create-checkout", verifyToken, async (req, res) => {
   return res.status(201).json({ success: true, url: session.url, sessionId: session.id, orderId: String(order._id), amount: order.amount, currency: CURRENCY });
 });
 
-async function verifySession({ stripe, sessionId, user }) {
-  const db = getDb();
-  const session = await stripe.checkout.sessions.retrieve(sessionId);
-  const orderId = session.client_reference_id || session.metadata?.orderId;
-  if (!orderId) { const e = new Error("Checkout session is not linked to an order."); e.status = 400; throw e; }
-  const order = await db.collection("orders").findOne({ _id: { $in: idVariants(orderId) } });
-  if (!order) { const e = new Error("Order not found for this session."); e.status = 404; throw e; }
-  if (String(order.buyerId) !== user.userId) { const e = new Error("This payment session does not belong to you."); e.status = 403; throw e; }
+async function applyPaidSession(db, session, order, stripeEventId = null) {
   const md = session.metadata || {};
   if (md.orderId && String(md.orderId) !== String(order._id)) { const e = new Error("Session order mismatch."); e.status = 400; throw e; }
   if (md.listingId && String(md.listingId) !== String(order.listingId)) { const e = new Error("Session listing mismatch."); e.status = 400; throw e; }
   if (md.buyerId && String(md.buyerId) !== String(order.buyerId)) { const e = new Error("Session buyer mismatch."); e.status = 400; throw e; }
   if (md.sellerId && String(md.sellerId) !== String(order.sellerId)) { const e = new Error("Session seller mismatch."); e.status = 400; throw e; }
+  if (session.mode && session.mode !== "payment") { const e = new Error("Invalid Checkout Session mode."); e.status = 400; throw e; }
   if (session.amount_total !== priceToMinor(order.amount)) { const e = new Error("Payment amount does not match the order amount."); e.status = 400; throw e; }
   if ((session.currency || "").toLowerCase() !== CURRENCY) { const e = new Error("Payment currency mismatch."); e.status = 400; throw e; }
 
@@ -113,25 +123,43 @@ async function verifySession({ stripe, sessionId, user }) {
   if (session.payment_status !== "paid") {
     return { order, alreadyPaid: false, unpaid: true, session };
   }
+
   // Conditional transition: only one verification wins (idempotent retries safe)
   const upd = await db.collection("orders").updateOne(
-    { _id: order._id, paymentStatus: { $ne: "paid" } },
+    { _id: order._id, paymentStatus: { $ne: "paid" }, status: { $nin: ["cancelled", "refunded"] } },
     { $set: { paymentStatus: "paid", status: "confirmed", updatedAt: new Date() } }
   );
   if (!upd.modifiedCount) {
     const fresh = await db.collection("orders").findOne({ _id: order._id });
-    return { order: fresh, alreadyPaid: fresh.paymentStatus === "paid", session };
+    return { order: fresh, alreadyPaid: fresh?.paymentStatus === "paid", session };
   }
+
+  const paymentUpdate = {
+    orderId: String(order._id),
+    transactionId: session.id,
+    amount: Number(order.amount),
+    currency: CURRENCY,
+    method: "stripe",
+    status: "paid",
+    stripeSessionId: session.id,
+    paymentIntentId: session.payment_intent || null,
+    gatewayResponse: {
+      id: session.id,
+      payment_status: session.payment_status,
+      status: session.status,
+      currency: session.currency,
+      amount_total: session.amount_total,
+    },
+    updatedAt: new Date(),
+  };
+  if (stripeEventId) paymentUpdate.stripeEventId = stripeEventId;
+
   await db.collection("payments").updateOne(
     { transactionId: session.id },
-    { $setOnInsert: { createdAt: new Date() },
-      $set: {
-        orderId: String(order._id), transactionId: session.id, amount: Number(order.amount),
-        method: "stripe", status: "paid", stripeSessionId: session.id,
-        paymentIntentId: session.payment_intent || null, updatedAt: new Date(),
-      } },
+    { $setOnInsert: { createdAt: new Date() }, $set: paymentUpdate },
     { upsert: true }
   );
+
   // Mark listing sold atomically (approved -> sold). If it was already sold
   // by a racing purchase, flag for admin refund instead of claiming success twice.
   const sold = await db.collection("listings").updateOne(
@@ -147,6 +175,79 @@ async function verifySession({ stripe, sessionId, user }) {
   await notify(db, order.buyerId, "payment_success", "Payment successful", "Your payment was verified. The seller can now ship your order.", { orderId: String(order._id) });
   const fresh = await db.collection("orders").findOne({ _id: order._id });
   return { order: fresh, alreadyPaid: false, session };
+}
+
+async function verifySession({ stripe, sessionId, user }) {
+  const db = getDb();
+  const session = await stripe.checkout.sessions.retrieve(sessionId);
+  const orderId = session.client_reference_id || session.metadata?.orderId;
+  if (!orderId) { const e = new Error("Checkout session is not linked to an order."); e.status = 400; throw e; }
+  const order = await db.collection("orders").findOne({ _id: { $in: idVariants(orderId) } });
+  if (!order) { const e = new Error("Order not found for this session."); e.status = 404; throw e; }
+  if (String(order.buyerId) !== user.userId) { const e = new Error("This payment session does not belong to you."); e.status = 403; throw e; }
+  return applyPaidSession(db, session, order);
+}
+
+export async function stripeWebhookHandler(req, res) {
+  const stripe = getStripe();
+  const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET;
+  if (!stripe || !webhookSecret) {
+    return res.status(503).json({ success: false, message: "Stripe webhook is not configured on the server." });
+  }
+
+  const signature = req.headers["stripe-signature"];
+  if (!signature) {
+    return res.status(400).json({ success: false, message: "Missing stripe-signature header." });
+  }
+
+  let event;
+  try {
+    event = stripe.webhooks.constructEvent(req.body, signature, webhookSecret);
+  } catch (e) {
+    console.error("Webhook signature verification failed:", e.message);
+    return res.status(400).json({ success: false, message: "Invalid webhook signature." });
+  }
+
+  try {
+    const db = getDb();
+    const alreadyProcessed = await db.collection("payments").findOne({ stripeEventId: event.id });
+    if (alreadyProcessed) {
+      return res.json({ received: true, duplicate: true });
+    }
+
+    const session = event.data?.object;
+    const orderId = session?.client_reference_id || session?.metadata?.orderId;
+
+    if (event.type === "checkout.session.completed" || event.type === "checkout.session.async_payment_succeeded") {
+      if (orderId) {
+        const order = await db.collection("orders").findOne({ _id: { $in: idVariants(orderId) } });
+        if (order) {
+          await applyPaidSession(db, session, order, event.id);
+        }
+      }
+    } else if (event.type === "checkout.session.async_payment_failed" || event.type === "checkout.session.expired") {
+      if (orderId) {
+        const order = await db.collection("orders").findOne({ _id: { $in: idVariants(orderId) } });
+        if (order && order.paymentStatus !== "paid") {
+          await db.collection("payments").updateOne(
+            { orderId: String(order._id), status: "pending" },
+            { $set: { status: "failed", stripeEventId: event.id, updatedAt: new Date() } }
+          );
+          if (event.type === "checkout.session.async_payment_failed") {
+            await db.collection("orders").updateOne(
+              { _id: order._id, paymentStatus: "unpaid" },
+              { $set: { paymentStatus: "failed", updatedAt: new Date() } }
+            );
+          }
+        }
+      }
+    }
+
+    return res.json({ received: true });
+  } catch (e) {
+    console.error("Webhook processing error:", e.message);
+    return res.status(500).json({ success: false, message: "Webhook processing failed." });
+  }
 }
 
 async function reqAdminIds(db) {
@@ -215,9 +316,9 @@ router.get("/admin/transactions", verifyToken, requireAdmin, async (req, res) =>
   const q = {};
   if (req.query.status) q.status = req.query.status;
   if (req.query.search) {
-    const rx = new RegExp(escapeRegex(String(req.query.search)), "i");
-    const orders = await db.collection("orders").find({ _id: rx }).limit(20).toArray().catch(() => []);
-    q.$or = [{ transactionId: rx }, ...(orders.length ? [{ orderId: { $in: orders.map((o) => String(o._id)) } }] : [])];
+    const search = String(req.query.search).trim();
+    const rx = new RegExp(escapeRegex(search), "i");
+    q.$or = [{ transactionId: rx }, { orderId: rx }];
   }
   const total = await db.collection("payments").countDocuments(q);
   const rows = await db.collection("payments").find(q).sort({ createdAt: -1 }).skip(skip).limit(limit).toArray();

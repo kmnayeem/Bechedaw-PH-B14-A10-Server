@@ -59,25 +59,33 @@ router.get("/admin/users/:id", verifyToken, requireAdmin, async (req, res) => {
 router.patch("/admin/users/:id/ban", verifyToken, requireAdmin, async (req, res) => {
   if (String(req.params.id) === req.userId) return res.status(400).json({ success: false, message: "You cannot ban your own account." });
   const db = getDb();
+  const target = await db.collection("user").findOne({ _id: { $in: idVariants(req.params.id) } });
+  if (!target) return res.status(404).json({ success: false, message: "User not found." });
+  if (target.role === "admin") return res.status(403).json({ success: false, message: "Admin accounts cannot be banned here." });
+
   const isBanned = !!req.body?.isBanned;
-  const r = await db.collection("user").updateOne({ _id: { $in: idVariants(req.params.id) } }, { $set: { isBanned, updatedAt: new Date() } });
-  if (!r.matchedCount) return res.status(404).json({ success: false, message: "User not found." });
+  const banReason = isBanned ? String(req.body?.banReason || "").trim().slice(0, 300) : "";
+
+  await db.collection("user").updateOne(
+    { _id: target._id },
+    { $set: { isBanned, banReason, updatedAt: new Date() } }
+  );
+
+  // Immediately invalidate active Better Auth sessions when banning a user.
+  if (isBanned) {
+    await db.collection("session").deleteMany({ userId: { $in: [String(target._id), target._id] } }).catch(() => {});
+  }
+
   return res.json({ success: true, message: isBanned ? "User banned." : "User unbanned." });
 });
 
-// Admin promotes a buyer to approved seller (never to admin via API body).
+// Direct Buyer <-> Seller role switching is intentionally disabled.
+// Buyers must apply via /api/seller-applications and be approved by an admin.
 router.patch("/admin/users/:id/role", verifyToken, requireAdmin, async (req, res) => {
-  const role = req.body?.role;
-  if (!["user", "seller"].includes(role)) return res.status(400).json({ success: false, message: "Role must be 'user' or 'seller'. Admin cannot be assigned here." });
-  const db = getDb();
-  const target = await db.collection("user").findOne({ _id: { $in: idVariants(req.params.id) } });
-  if (!target) return res.status(404).json({ success: false, message: "User not found." });
-  if (target.role === "admin") return res.status(400).json({ success: false, message: "Admin accounts cannot be changed here." });
-  const set = { role, updatedAt: new Date() };
-  if (role === "seller") set.sellerStatus = "approved";
-  if (role === "user") set.sellerStatus = null;
-  await db.collection("user").updateOne({ _id: target._id }, { $set: set });
-  return res.json({ success: true, message: role === "seller" ? "User promoted to approved seller." : "User role set to buyer." });
+  return res.status(403).json({
+    success: false,
+    message: "Direct role switching is disabled. Buyers must submit a seller application for admin approval.",
+  });
 });
 
 export default router;

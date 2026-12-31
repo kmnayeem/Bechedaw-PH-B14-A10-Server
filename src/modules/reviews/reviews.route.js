@@ -23,6 +23,7 @@ router.post("/reviews", verifyToken, async (req, res) => {
   const order = await db.collection("orders").findOne({ _id: { $in: idVariants(orderId) } });
   if (!order) return res.status(404).json({ success: false, message: "Order not found." });
   if (String(order.buyerId) !== req.userId) return res.status(403).json({ success: false, message: "Only the buyer of this order can review it." });
+  if (order.paymentStatus !== "paid") return res.status(400).json({ success: false, message: "Reviews are allowed only for paid orders." });
   if (order.status !== "delivered") return res.status(400).json({ success: false, message: "Reviews are allowed only after the order is delivered." });
   const doc = {
     orderId: String(order._id), reviewerId: req.userId, sellerId: String(order.sellerId),

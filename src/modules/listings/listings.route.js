@@ -12,6 +12,38 @@ const SORTS = {
   popular: { views: -1 },
 };
 
+const pendingSubscribers = new Set();
+const featuredSubscribers = new Set();
+
+async function getPendingListingCount(db) {
+  return db.collection("listings").countDocuments({ status: "pending" });
+}
+
+async function broadcastPendingCount(db) {
+  if (!pendingSubscribers.size) return;
+  const count = await getPendingListingCount(db).catch(() => 0);
+  const payload = `data: ${JSON.stringify({ pendingCount: count })}\n\n`;
+  for (const res of pendingSubscribers) {
+    try {
+      res.write(payload);
+    } catch {
+      pendingSubscribers.delete(res);
+    }
+  }
+}
+
+function broadcastFeaturedUpdate() {
+  if (!featuredSubscribers.size) return;
+  const payload = `data: ${JSON.stringify({ updatedAt: Date.now() })}\n\n`;
+  for (const res of featuredSubscribers) {
+    try {
+      res.write(payload);
+    } catch {
+      featuredSubscribers.delete(res);
+    }
+  }
+}
+
 function validateListing(body, partial = false) {
   const out = {};
   const has = (k) => body?.[k] !== undefined;
@@ -39,6 +71,13 @@ function validateListing(body, partial = false) {
     out.location = String(body?.location || "").trim().slice(0, 120);
     if (!out.location) return { error: "Location is required." };
   }
+  if (has("quantity")) {
+    const qty = Number(body?.quantity);
+    if (!Number.isInteger(qty) || qty < 1) return { error: "Quantity must be at least 1." };
+    out.quantity = qty;
+  } else if (!partial) {
+    out.quantity = 1;
+  }
   if (has("images")) {
     const imgs = Array.isArray(body.images) ? body.images.filter((i) => typeof i === "string" && /^https?:\/\//i.test(i)).slice(0, 8) : [];
     out.images = imgs;
@@ -58,12 +97,23 @@ async function shape(db, listing) {
   };
 }
 
-export function buildPublicQuery(query) {
+export async function buildPublicQuery(query, db = null) {
   const q = { status: "approved" };
   const search = String(query.search || query.q || "").trim();
   if (search) {
     const rx = new RegExp(escapeRegex(search), "i");
-    q.$or = [{ title: rx }, { description: rx }, { location: rx }];
+    const orConditions = [{ title: rx }, { description: rx }, { location: rx }];
+    if (db) {
+      const matchedCats = await db
+        .collection("categories")
+        .find({ name: rx, isActive: { $ne: false } })
+        .project({ _id: 1 })
+        .toArray();
+      if (matchedCats.length > 0) {
+        orConditions.push({ categoryId: { $in: matchedCats.map((c) => String(c._id)) } });
+      }
+    }
+    q.$or = orConditions;
   }
   const cat = query.categoryId || query.category;
   if (cat) q.categoryId = String(cat);
@@ -82,7 +132,7 @@ export function buildPublicQuery(query) {
 router.get("/listings", async (req, res) => {
   const db = getDb();
   const { page, limit, skip } = parsePagination(req.query);
-  const q = buildPublicQuery(req.query);
+  const q = await buildPublicQuery(req.query, db);
   const sort = SORTS[req.query.sort] || SORTS.newest;
   const total = await db.collection("listings").countDocuments(q);
   const docs = await db.collection("listings").find(q).sort(sort).skip(skip).limit(limit).toArray();
@@ -92,8 +142,32 @@ router.get("/listings", async (req, res) => {
 
 router.get("/listings/featured", async (req, res) => {
   const db = getDb();
-  const docs = await db.collection("listings").find({ status: "approved", isFeatured: true }).sort({ views: -1 }).limit(8).toArray();
+  const docs = await db.collection("listings").find({ status: "approved" }).sort({ updatedAt: -1, createdAt: -1 }).limit(8).toArray();
   return res.json({ success: true, items: await Promise.all(docs.map((d) => shape(db, d))) });
+});
+
+router.get("/listings/featured-stream", (req, res) => {
+  res.setHeader("Content-Type", "text/event-stream");
+  res.setHeader("Cache-Control", "no-cache");
+  res.setHeader("Connection", "keep-alive");
+  res.flushHeaders?.();
+
+  featuredSubscribers.add(res);
+  res.write(`data: ${JSON.stringify({ connected: true })}\n\n`);
+
+  const keepAlive = setInterval(() => {
+    try {
+      res.write(": ping\n\n");
+    } catch {
+      clearInterval(keepAlive);
+      featuredSubscribers.delete(res);
+    }
+  }, 25000);
+
+  req.on("close", () => {
+    clearInterval(keepAlive);
+    featuredSubscribers.delete(res);
+  });
 });
 
 router.get("/listings/:id", async (req, res) => {
@@ -109,7 +183,7 @@ router.get("/listings/:id", async (req, res) => {
   return res.json({ success: true, listing: await shape(db, doc) });
 });
 
-// Seller: create (approved sellers only) -> starts pending
+// Seller: create -> starts pending for admin moderation
 router.post("/seller/listings", verifyToken, requireApprovedSeller, async (req, res) => {
   const { value, error } = validateListing(req.body);
   if (error) return res.status(400).json({ success: false, message: error });
@@ -122,6 +196,7 @@ router.post("/seller/listings", verifyToken, requireApprovedSeller, async (req, 
     createdAt: new Date(), updatedAt: new Date(),
   };
   const r = await db.collection("listings").insertOne(doc);
+  await broadcastPendingCount(db);
   return res.status(201).json({ success: true, message: "Listing submitted for admin approval.", listing: { ...doc, _id: String(r.insertedId) } });
 });
 
@@ -150,12 +225,9 @@ router.patch("/seller/listings/:id", verifyToken, requireApprovedSeller, async (
     if (!cat) return res.status(400).json({ success: false, message: "Selected category does not exist." });
     value.categoryId = String(cat._id);
   }
-  // Editing an approved listing sends it back for re-moderation so the
-  // public listing always matches what an admin approved.
   const set = { ...value, updatedAt: new Date() };
-  if (doc.status === "approved") { set.status = "pending"; set.isFeatured = false; }
   await db.collection("listings").updateOne({ _id: doc._id }, { $set: set });
-  return res.json({ success: true, message: doc.status === "approved" ? "Listing updated and sent for re-approval." : "Listing updated." });
+  return res.json({ success: true, message: "Listing updated." });
 });
 
 router.delete("/seller/listings/:id", verifyToken, requireApprovedSeller, async (req, res) => {
@@ -166,10 +238,44 @@ router.delete("/seller/listings/:id", verifyToken, requireApprovedSeller, async 
   if (paidOrder) return res.status(400).json({ success: false, message: "This listing has a paid order and cannot be deleted. Order records must be preserved." });
   await db.collection("listings").deleteOne({ _id: doc._id });
   await db.collection("wishlist").deleteMany({ listingId: String(doc._id) });
+  if (doc.status === "pending") await broadcastPendingCount(db);
+  if (doc.status === "approved") broadcastFeaturedUpdate();
   return res.json({ success: true, message: "Listing deleted." });
 });
 
 // Admin moderation
+router.get("/admin/listings/pending-count", verifyToken, requireAdmin, async (req, res) => {
+  const db = getDb();
+  const pendingCount = await getPendingListingCount(db);
+  return res.json({ success: true, pendingCount });
+});
+
+router.get("/admin/listings/pending-stream", verifyToken, requireAdmin, async (req, res) => {
+  res.setHeader("Content-Type", "text/event-stream");
+  res.setHeader("Cache-Control", "no-cache");
+  res.setHeader("Connection", "keep-alive");
+  res.flushHeaders?.();
+
+  pendingSubscribers.add(res);
+  const db = getDb();
+  const initialCount = await getPendingListingCount(db).catch(() => 0);
+  res.write(`data: ${JSON.stringify({ pendingCount: initialCount })}\n\n`);
+
+  const keepAlive = setInterval(() => {
+    try {
+      res.write(": ping\n\n");
+    } catch {
+      clearInterval(keepAlive);
+      pendingSubscribers.delete(res);
+    }
+  }, 25000);
+
+  req.on("close", () => {
+    clearInterval(keepAlive);
+    pendingSubscribers.delete(res);
+  });
+});
+
 router.get("/admin/listings", verifyToken, requireAdmin, async (req, res) => {
   const db = getDb();
   const { page, limit, skip } = parsePagination(req.query);
@@ -192,8 +298,20 @@ router.patch("/admin/listings/:id/status", verifyToken, requireAdmin, async (req
   const doc = await db.collection("listings").findOne({ _id: { $in: idVariants(req.params.id) } });
   if (!doc) return res.status(404).json({ success: false, message: "Listing not found." });
   if (doc.status === "sold" && status !== "pending") return res.status(400).json({ success: false, message: "A sold listing cannot change status here." });
-  await db.collection("listings").updateOne({ _id: doc._id }, { $set: { status, updatedAt: new Date() } });
-  await notify(db, doc.sellerId, "listing_status", "Listing updated", `Your listing "${doc.title}" was ${status}.`, { listingId: String(doc._id) });
+  const rejectionReason = status === "rejected" ? String(req.body?.rejectionReason || "").trim().slice(0, 500) : "";
+  const updateFields = {
+    status,
+    moderatedBy: req.userId,
+    moderatedAt: new Date(),
+    updatedAt: new Date(),
+    ...(status === "approved" ? { isFeatured: true } : {}),
+    ...(status === "rejected" ? { rejectionReason, isFeatured: false } : { rejectionReason: "" }),
+  };
+  await db.collection("listings").updateOne({ _id: doc._id }, { $set: updateFields });
+  await broadcastPendingCount(db);
+  if (status === "approved" || doc.status === "approved") broadcastFeaturedUpdate();
+  const reasonNote = rejectionReason ? ` Reason: ${rejectionReason}` : "";
+  await notify(db, doc.sellerId, "listing_status", "Listing updated", `Your listing "${doc.title}" was ${status}.${reasonNote}`, { listingId: String(doc._id) });
   return res.json({ success: true, message: `Listing ${status}.` });
 });
 
@@ -212,6 +330,8 @@ router.delete("/admin/listings/:id", verifyToken, requireAdmin, async (req, res)
   if (!doc) return res.status(404).json({ success: false, message: "Listing not found." });
   await db.collection("listings").deleteOne({ _id: doc._id });
   await db.collection("wishlist").deleteMany({ listingId: String(doc._id) });
+  if (doc.status === "pending") await broadcastPendingCount(db);
+  if (doc.status === "approved") broadcastFeaturedUpdate();
   return res.json({ success: true, message: "Listing removed." });
 });
 

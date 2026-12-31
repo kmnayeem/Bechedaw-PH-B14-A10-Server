@@ -56,6 +56,7 @@ export function sanitizeUser(u) {
     businessName: rest.businessName || "",
     businessDescription: rest.businessDescription || "",
     isBanned: !!rest.isBanned,
+    banReason: rest.banReason || "",
     emailVerified: !!rest.emailVerified,
     createdAt: rest.createdAt || null,
     updatedAt: rest.updatedAt || null,

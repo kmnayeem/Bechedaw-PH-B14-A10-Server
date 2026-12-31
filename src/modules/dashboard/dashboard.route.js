@@ -1,7 +1,7 @@
 import { Router } from "express";
 import { getDb } from "../../config/db.js";
 import { verifyToken, requireAdmin } from "../../middleware/auth.js";
-import { lastMonths, monthKey } from "../../utils/helpers.js";
+import { idVariants, lastMonths, monthKey } from "../../utils/helpers.js";
 import { shapeOrder } from "../orders/orders.route.js";
 
 const router = Router();
@@ -76,6 +76,8 @@ router.get("/dashboard/admin", verifyToken, requireAdmin, async (req, res) => {
     db.collection("orders").countDocuments({}),
   ]);
   const statusDist = await db.collection("listings").aggregate([{ $group: { _id: "$status", count: { $sum: 1 } } }]).toArray();
+  const paymentStatusDist = await db.collection("payments").aggregate([{ $group: { _id: "$status", count: { $sum: 1 }, amount: { $sum: "$amount" } } }]).toArray();
+  const sellerAppDist = await db.collection("sellerApplications").aggregate([{ $group: { _id: "$status", count: { $sum: 1 } } }]).toArray();
   const paidOrders = await db.collection("orders").find({ paymentStatus: "paid" }).toArray();
   const allOrders = await db.collection("orders").find({}).toArray();
   const allListings = await db.collection("listings").find({}).toArray();
@@ -86,17 +88,40 @@ router.get("/dashboard/admin", verifyToken, requireAdmin, async (req, res) => {
   ]).toArray();
   const popularCategories = [];
   for (const c of popularCategoriesRaw) {
-    const cat = await db.collection("categories").findOne({ _id: c._id }).catch(() => null);
-    popularCategories.push({ categoryId: String(c._id), listingCount: c.count });
+    const cat = await db.collection("categories").findOne({ _id: { $in: idVariants(c._id) } }).catch(() => null);
+    popularCategories.push({ categoryId: String(c._id), name: cat?.name || "Uncategorized", listingCount: c.count });
   }
   const approvedApps = await db.collection("sellerApplications").find({ status: "approved", reviewedAt: { $exists: true, $ne: null } }).toArray();
+  const listingStatusDistribution = Object.fromEntries(statusDist.map((s) => [s._id || "unknown", s.count]));
+  const paymentStatusDistribution = Object.fromEntries(paymentStatusDist.map((s) => [s._id || "unknown", s.count]));
+  const sellerApplicationStatusDistribution = Object.fromEntries(sellerAppDist.map((s) => [s._id || "unknown", s.count]));
+  const paidRow = paymentStatusDist.find((s) => s._id === "paid");
+  const refundedRow = paymentStatusDist.find((s) => s._id === "refunded");
+  const successfulPayments = paidRow?.count || 0;
+  const grossPaymentVolume = paidRow?.amount || 0;
+  const totalRefunds = refundedRow?.amount || 0;
+  const netPaymentRevenue = Math.max(0, grossPaymentVolume - totalRefunds);
   return res.json({
     success: true,
     stats: {
-      totalUsers, totalSellers, pendingSellers, approvedSellers, totalListings, totalOrders,
+      totalUsers,
+      totalSellers,
+      pendingSellers,
+      approvedSellers,
+      totalListings,
+      pendingListings: listingStatusDistribution.pending || 0,
+      approvedListings: listingStatusDistribution.approved || 0,
+      soldListings: listingStatusDistribution.sold || 0,
+      totalOrders,
       totalRevenue: paidOrders.reduce((s, o) => s + Number(o.amount || 0), 0),
+      successfulPayments,
+      grossPaymentVolume,
+      totalRefunds,
+      netPaymentRevenue,
     },
-    listingStatusDistribution: Object.fromEntries(statusDist.map((s) => [s._id || "unknown", s.count])),
+    listingStatusDistribution,
+    paymentStatusDistribution,
+    sellerApplicationStatusDistribution,
     monthlyRevenue: monthly(paidOrders, months),
     monthlyOrders: monthly(allOrders, months, "createdAt", null, null),
     monthlyListings: monthly(allListings, months, "createdAt", null, null),

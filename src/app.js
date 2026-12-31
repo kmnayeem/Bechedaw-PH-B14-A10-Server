@@ -8,7 +8,7 @@ import categoriesRouter from "./modules/categories/categories.route.js";
 import listingsRouter from "./modules/listings/listings.route.js";
 import sellerApplicationsRouter from "./modules/sellerApplications/sellerApplications.route.js";
 import ordersRouter from "./modules/orders/orders.route.js";
-import paymentsRouter from "./modules/payments/payments.route.js";
+import paymentsRouter, { stripeWebhookHandler } from "./modules/payments/payments.route.js";
 import reviewsRouter from "./modules/reviews/reviews.route.js";
 import wishlistRouter from "./modules/wishlist/wishlist.route.js";
 import notificationsRouter from "./modules/notifications/notifications.route.js";
@@ -29,6 +29,9 @@ app.use(cors({
   methods: ["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
   allowedHeaders: ["Content-Type", "Authorization"],
 }));
+// Stripe webhook must receive the raw body for signature verification before express.json().
+app.post("/api/payments/webhook", express.raw({ type: "application/json" }), stripeWebhookHandler);
+
 app.use(express.json({ limit: "1mb" }));
 
 app.get("/", (req, res) => res.json({ success: true, service: "Bechedaw.com API", status: "running" }));

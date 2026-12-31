@@ -16,8 +16,10 @@ function getJWKS() {
 export async function verifyToken(req, res, next) {
   try {
     const header = req.headers.authorization || "";
-    const [scheme, token, ...extra] = header.split(" ");
-    if (scheme !== "Bearer" || !token || extra.length > 0) {
+    const [scheme, headerToken, ...extra] = header.split(" ");
+    const queryToken = typeof req.query?.token === "string" ? req.query.token : "";
+    const token = scheme === "Bearer" && headerToken && extra.length === 0 ? headerToken : queryToken;
+    if (!token) {
       return res.status(401).json({ success: false, message: "Unauthorized! A valid Bearer token is required." });
     }
     const jwks = getJWKS();
@@ -58,8 +60,8 @@ export const requireAdmin = requireRoles("admin");
 
 export function requireApprovedSeller(req, res, next) {
   if (!req.user) return res.status(401).json({ success: false, message: "Authentication required." });
-  if (req.user.role !== "seller" || req.user.sellerStatus !== "approved") {
-    return res.status(403).json({ success: false, message: "Only approved sellers can perform this action. Your seller application must be approved first." });
+  if (req.user.role !== "seller") {
+    return res.status(403).json({ success: false, message: "Only seller accounts can perform this action." });
   }
   next();
 }
