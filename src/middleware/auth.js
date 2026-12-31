@@ -1,0 +1,65 @@
+import { createRemoteJWKSet, jwtVerify } from "jose";
+import { getDb } from "../config/db.js";
+import { idVariants, sanitizeUser } from "../utils/helpers.js";
+
+const authBase = (process.env.BETTER_AUTH_URL || process.env.CLIENT_URL || "").replace(/\/$/, "");
+let JWKS = null;
+function getJWKS() {
+  if (!authBase) return null;
+  if (!JWKS) JWKS = createRemoteJWKSet(new URL("/api/auth/jwks", authBase));
+  return JWKS;
+}
+
+// Verifies BetterAuth JWT signature via JWKS (never just decodes),
+// then loads the CURRENT user document so role/ban/sellerStatus
+// changes made in the DB take effect immediately.
+export async function verifyToken(req, res, next) {
+  try {
+    const header = req.headers.authorization || "";
+    const [scheme, token, ...extra] = header.split(" ");
+    if (scheme !== "Bearer" || !token || extra.length > 0) {
+      return res.status(401).json({ success: false, message: "Unauthorized! A valid Bearer token is required." });
+    }
+    const jwks = getJWKS();
+    if (!jwks) return res.status(500).json({ success: false, message: "Auth server URL is not configured." });
+    const { payload } = await jwtVerify(token, jwks);
+    req.tokenPayload = payload;
+    const userId = payload.sub || payload.id || payload.userId;
+    const db = getDb();
+    let dbUser = null;
+    if (userId) dbUser = await db.collection("user").findOne({ _id: { $in: idVariants(userId) } });
+    if (!dbUser && payload.email) dbUser = await db.collection("user").findOne({ email: payload.email });
+    if (!dbUser) {
+      return res.status(401).json({ success: false, message: "User account not found. Please sign in again." });
+    }
+    if (dbUser.isBanned) {
+      return res.status(403).json({ success: false, message: "This account has been banned." });
+    }
+    req.user = sanitizeUser(dbUser);
+    req.dbUser = dbUser;
+    req.userId = String(dbUser._id);
+    next();
+  } catch (e) {
+    return res.status(401).json({ success: false, message: "Invalid or expired token." });
+  }
+}
+
+export function requireRoles(...roles) {
+  return (req, res, next) => {
+    if (!req.user) return res.status(401).json({ success: false, message: "Authentication required." });
+    if (!roles.includes(req.user.role)) {
+      return res.status(403).json({ success: false, message: "You do not have permission to perform this action." });
+    }
+    next();
+  };
+}
+
+export const requireAdmin = requireRoles("admin");
+
+export function requireApprovedSeller(req, res, next) {
+  if (!req.user) return res.status(401).json({ success: false, message: "Authentication required." });
+  if (req.user.role !== "seller" || req.user.sellerStatus !== "approved") {
+    return res.status(403).json({ success: false, message: "Only approved sellers can perform this action. Your seller application must be approved first." });
+  }
+  next();
+}
